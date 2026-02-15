@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Radar Dance | Global Broadcast Station</title>
+    <title>Radar Dance | LIVE Global Station</title>
     
     <!-- CSS & Fonts -->
     <script src="https://cdn.tailwindcss.com"></script>
@@ -14,18 +14,35 @@
     <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
     <script src="https://unpkg.com/@babel/standalone@7.23.10/babel.min.js"></script>
     
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js";
+        import { getFirestore, doc, onSnapshot, setDoc } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-firestore.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js";
+
+        // Expose to window for Babel script usage
+        window.FirebaseLib = { 
+            initializeApp, getFirestore, doc, onSnapshot, setDoc, 
+            getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged 
+        };
+    </script>
+    
     <style>
         body { font-family: 'Inter', sans-serif; background-color: #000; color: #fff; margin: 0; overflow-x: hidden; }
         @keyframes spin-vinyl { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
         .animate-spin-vinyl { animation: spin-vinyl 12s linear infinite; }
         .glass { background: rgba(24, 24, 27, 0.7); backdrop-filter: blur(16px); border: 1px solid rgba(255, 255, 255, 0.08); }
-        .loading-pulse { animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
-        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }
+        .live-glow { box-shadow: 0 0 20px rgba(236, 72, 153, 0.3); }
         
         ::-webkit-scrollbar { width: 6px; }
         ::-webkit-scrollbar-track { background: #000; }
         ::-webkit-scrollbar-thumb { background: #333; border-radius: 10px; }
         ::-webkit-scrollbar-thumb:hover { background: #ff0080; }
+
+        .vinyl-container {
+            position: relative;
+            transition: transform 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+        }
     </style>
 </head>
 <body class="selection:bg-pink-500">
@@ -36,80 +53,88 @@
 
         const LOGO_URL = 'https://i.postimg.cc/FKR8GR9k/Gemini-Generated-Image-5oa71q5oa71q5oa7.png';
         const ADMIN_PIN = "780018";
-        const SERVER_URL = "https://radarradio-server.onrender.com";
+        
+        // Configuration from environment
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'radar-dance-radio';
 
         function App() {
             const [view, setView] = useState('player'); 
             const [isAdminAuth, setIsAdminAuth] = useState(false);
             const [pinInput, setPinInput] = useState("");
-            const [serverOnline, setServerOnline] = useState(true);
+            const [user, setUser] = useState(null);
+            const [connectionStatus, setConnectionStatus] = useState('connecting');
             const [stationState, setStationState] = useState({
                 isPlaying: false,
-                currentTrackTitle: 'Initializing...',
+                currentTrackTitle: 'Connecting...',
                 trackUrl: '',
                 startedAt: null
             });
 
-            // Exponential Backoff Fetch Logic
-            const fetchWithRetry = async (url, options = {}, retries = 5, backoff = 1000) => {
-                try {
-                    const response = await fetch(url, options);
-                    if (!response.ok) throw new Error(`HTTP Error: ${response.status}`);
-                    return await response.json();
-                } catch (err) {
-                    if (retries > 0) {
-                        await new Promise(resolve => setTimeout(resolve, backoff));
-                        return fetchWithRetry(url, options, retries - 1, backoff * 2);
-                    }
-                    throw err;
-                }
-            };
+            // Firebase Instance Refs
+            const dbRef = useRef(null);
+            const authRef = useRef(null);
 
-            // Sync with Render Server
             useEffect(() => {
-                let isMounted = true;
+                const { initializeApp, getFirestore, getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, doc, onSnapshot } = window.FirebaseLib;
                 
-                const fetchStatus = async () => {
+                const app = initializeApp(firebaseConfig);
+                const db = getFirestore(app);
+                const auth = getAuth(app);
+                dbRef.current = db;
+                authRef.current = auth;
+
+                const initAuth = async () => {
                     try {
-                        const data = await fetchWithRetry(`${SERVER_URL}/status`);
-                        if (isMounted) {
-                            setStationState(data);
-                            setServerOnline(true);
+                        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                            await signInWithCustomToken(auth, __initial_auth_token);
+                        } else {
+                            await signInAnonymously(auth);
                         }
                     } catch (err) {
-                        if (isMounted) {
-                            console.error("Server unreachable after retries. Operating in local-only mode.");
-                            setServerOnline(false);
-                            // Set a readable offline state if we've never connected
-                            if (stationState.currentTrackTitle === 'Initializing...') {
-                                setStationState(s => ({ ...s, currentTrackTitle: 'Local Mode Active' }));
-                            }
-                        }
+                        console.error("Auth failed:", err);
+                        setConnectionStatus('error');
                     }
                 };
 
-                fetchStatus();
-                const interval = setInterval(fetchStatus, 10000); // Poll every 10s to reduce server load
-                return () => {
-                    isMounted = false;
-                    clearInterval(interval);
-                };
+                initAuth();
+
+                const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
+                    setUser(currentUser);
+                    if (currentUser) {
+                        setConnectionStatus('online');
+                        
+                        // Subscribe to Station Data
+                        const stationDoc = doc(db, 'artifacts', appId, 'public', 'data', 'stationControl', 'currentState');
+                        const unsubscribeStore = onSnapshot(stationDoc, (snapshot) => {
+                            if (snapshot.exists()) {
+                                setStationState(snapshot.data());
+                            } else {
+                                setStationState({ isPlaying: false, currentTrackTitle: 'Off Air', trackUrl: '' });
+                            }
+                        }, (err) => {
+                            console.error("Firestore sync error:", err);
+                            setConnectionStatus('error');
+                        });
+
+                        return () => unsubscribeStore();
+                    }
+                });
+
+                return () => unsubscribeAuth();
             }, []);
 
             const updateStation = async (newState) => {
+                if (!user || !dbRef.current) return false;
+                const { doc, setDoc } = window.FirebaseLib;
+                const stationRef = doc(dbRef.current, 'artifacts', appId, 'public', 'data', 'stationControl', 'currentState');
+                
                 try {
-                    // Try to update server first
-                    await fetchWithRetry(`${SERVER_URL}/update`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(newState)
-                    });
-                    setStationState(newState);
-                    setServerOnline(true);
+                    await setDoc(stationRef, newState);
+                    return true;
                 } catch (err) {
-                    console.warn("Could not sync update with server. Applying locally.");
-                    setStationState(newState);
-                    setServerOnline(false);
+                    console.error("Update failed:", err);
+                    return false;
                 }
             };
 
@@ -120,14 +145,17 @@
                             <img src={LOGO_URL} className="h-10 w-10 rounded-full border border-pink-600 shadow-lg" alt="Logo" />
                             <div className="hidden sm:block leading-tight">
                                 <h1 className="text-lg font-black italic uppercase tracking-tighter text-pink-500">Radar Dance</h1>
-                                <p className="text-[9px] uppercase tracking-[0.3em] text-zinc-500 font-bold">
-                                    {serverOnline ? 'Global Network' : 'Local Backup Mode'}
-                                </p>
+                                <div className="flex items-center gap-1.5">
+                                    <div className={`w-1.5 h-1.5 rounded-full ${connectionStatus === 'online' ? 'bg-green-500 animate-pulse' : 'bg-red-500'}`}></div>
+                                    <p className="text-[8px] uppercase tracking-[0.2em] text-zinc-500 font-bold">
+                                        {connectionStatus === 'online' ? 'SYSTEMS ONLINE' : 'OFFLINE'}
+                                    </p>
+                                </div>
                             </div>
                         </div>
                         <div className="flex gap-1 bg-zinc-900 p-1 rounded-full border border-white/5">
-                            <button onClick={() => setView('player')} className={`px-4 py-1.5 rounded-full text-[10px] font-black tracking-widest transition-all ${view === 'player' ? 'bg-pink-600' : 'text-zinc-500'}`}>LISTEN</button>
-                            <button onClick={() => setView('admin')} className={`px-4 py-1.5 rounded-full text-[10px] font-black tracking-widest transition-all ${view === 'admin' ? 'bg-violet-600' : 'text-zinc-500'}`}>STUDIO</button>
+                            <button onClick={() => setView('player')} className={`px-4 py-1.5 rounded-full text-[10px] font-black tracking-widest transition-all ${view === 'player' ? 'bg-pink-600' : 'text-zinc-500 hover:text-white'}`}>PLAYER</button>
+                            <button onClick={() => setView('admin')} className={`px-4 py-1.5 rounded-full text-[10px] font-black tracking-widest transition-all ${view === 'admin' ? 'bg-violet-600' : 'text-zinc-500 hover:text-white'}`}>STUDIO</button>
                         </div>
                     </nav>
 
@@ -137,27 +165,36 @@
                         ) : (
                             !isAdminAuth ? (
                                 <div className="glass p-10 rounded-[2.5rem] w-full max-w-sm text-center shadow-2xl">
-                                    <h2 className="text-xl font-black uppercase mb-6 italic tracking-tighter text-zinc-300">Studio Entry</h2>
-                                    <form onSubmit={(e) => { e.preventDefault(); if(pinInput === ADMIN_PIN) setIsAdminAuth(true); else setPinInput(""); }} className="space-y-4">
-                                        <input type="password" placeholder="••••••" value={pinInput} onChange={(e) => setPinInput(e.target.value)} className="w-full bg-black/50 border border-white/10 p-5 rounded-2xl text-center text-3xl font-black tracking-[0.4em] focus:border-pink-500 outline-none transition-all" maxLength="6" />
-                                        <button className="w-full bg-white text-black py-4 rounded-2xl font-black uppercase text-xs tracking-widest hover:bg-pink-500 hover:text-white transition-all">Unlock Studio</button>
+                                    <h2 className="text-xl font-black uppercase mb-6 italic tracking-tighter text-zinc-300">Studio Login</h2>
+                                    <form onSubmit={(e) => { 
+                                        e.preventDefault(); 
+                                        if(pinInput === ADMIN_PIN) setIsAdminAuth(true); 
+                                        else {
+                                            setPinInput("");
+                                            // Optional: visual feedback for wrong pin
+                                        }
+                                    }} className="space-y-4">
+                                        <input 
+                                            type="password" 
+                                            placeholder="••••••" 
+                                            value={pinInput} 
+                                            onChange={(e) => setPinInput(e.target.value)} 
+                                            className="w-full bg-black/50 border border-white/10 p-5 rounded-2xl text-center text-3xl font-black tracking-[0.4em] focus:border-pink-500 outline-none transition-all" 
+                                            maxLength="6" 
+                                        />
+                                        <button className="w-full bg-white text-black py-4 rounded-2xl font-black uppercase text-xs tracking-widest hover:bg-pink-500 hover:text-white transition-all">
+                                            Unlock Studio
+                                        </button>
                                     </form>
-                                    <div className="mt-4 p-3 bg-zinc-900/50 rounded-xl border border-white/5">
-                                        <p className="text-[10px] text-zinc-400 uppercase tracking-widest leading-relaxed">
-                                            {serverOnline ? 'Sync: Connected' : 'Sync: Failed (Local Only)'}
-                                        </p>
-                                    </div>
                                 </div>
                             ) : (
-                                <AdminView state={stationState} update={updateStation} serverOnline={serverOnline} />
+                                <AdminView state={stationState} update={updateStation} />
                             )
                         )}
                     </main>
 
                     <footer className="p-8 text-center opacity-30">
-                        <p className="text-[9px] font-bold uppercase tracking-[0.4em] text-zinc-600">
-                            {serverOnline ? 'Backend: Operational' : 'Backend: Connection Error'}
-                        </p>
+                        <p className="text-[9px] font-bold uppercase tracking-[0.4em] text-zinc-600">SESSION ID: {user?.uid || '...'}</p>
                     </footer>
                 </div>
             );
@@ -166,124 +203,140 @@
         function PlayerView({ state }) {
             const audioRef = useRef(null);
             const [localPlaying, setLocalPlaying] = useState(false);
+            const [error, setError] = useState(null);
 
+            // Sync audio source when track changes
             useEffect(() => {
-                if (localPlaying && audioRef.current) {
+                if (audioRef.current && state.trackUrl) {
                     audioRef.current.load();
-                    audioRef.current.play().catch(() => setLocalPlaying(false));
+                    if (localPlaying) {
+                        audioRef.current.play().catch(err => {
+                            console.error("Playback failed:", err);
+                            setLocalPlaying(false);
+                            setError("Unable to play stream");
+                        });
+                    }
                 }
             }, [state.trackUrl]);
 
             const toggle = () => {
                 if (!audioRef.current) return;
+                setError(null);
                 if (localPlaying) {
                     audioRef.current.pause();
+                    setLocalPlaying(false);
                 } else {
-                    audioRef.current.play().catch(err => {
-                        console.error("Playback failed:", err);
-                    });
+                    audioRef.current.play()
+                        .then(() => setLocalPlaying(true))
+                        .catch(err => {
+                            console.error(err);
+                            setError("Click again to listen");
+                        });
                 }
-                setLocalPlaying(!localPlaying);
             };
 
             return (
                 <div className="w-full flex flex-col items-center space-y-12">
-                    <div className="relative">
-                        <div className={`absolute -inset-16 bg-pink-600/20 blur-[120px] rounded-full transition-opacity ${state.isPlaying && localPlaying ? 'opacity-100' : 'opacity-0'}`}></div>
-                        <img src={LOGO_URL} className={`w-64 h-64 md:w-80 md:h-80 rounded-full border-[12px] border-zinc-900 shadow-2xl transition-all ${state.isPlaying && localPlaying ? 'animate-spin-vinyl scale-105' : 'grayscale opacity-50'}`} />
-                        {state.isPlaying && <div className="absolute -top-4 -right-4 bg-red-600 px-4 py-1 rounded-full font-black text-[10px] uppercase animate-pulse border border-red-400 shadow-lg shadow-red-500/30">Live</div>}
+                    <div className="relative group vinyl-container">
+                        <div className={`absolute -inset-16 bg-pink-600/20 blur-[120px] rounded-full transition-opacity duration-1000 ${state.isPlaying && localPlaying ? 'opacity-100' : 'opacity-0'}`}></div>
+                        <img 
+                            src={LOGO_URL} 
+                            className={`w-64 h-64 md:w-80 md:h-80 rounded-full border-[12px] border-zinc-900 shadow-2xl transition-all duration-700 ${state.isPlaying && localPlaying ? 'animate-spin-vinyl scale-105' : 'grayscale opacity-50'}`} 
+                        />
+                        {state.isPlaying && (
+                            <div className="absolute -top-4 -right-4 bg-red-600 px-5 py-1.5 rounded-full font-black text-[10px] uppercase animate-pulse border border-red-400 live-glow z-10">
+                                Live
+                            </div>
+                        )}
                     </div>
-                    <div className="text-center space-y-3 px-4 max-w-lg">
-                        <h2 className="text-4xl md:text-6xl font-black italic tracking-tighter uppercase leading-none truncate max-w-full">
-                            {state.isPlaying ? state.currentTrackTitle : "Off Air"}
+                    
+                    <div className="text-center space-y-4 px-4 w-full">
+                        <h2 className="text-4xl md:text-6xl font-black italic tracking-tighter uppercase leading-none truncate max-w-2xl mx-auto">
+                            {state.isPlaying ? state.currentTrackTitle : "Station Idle"}
                         </h2>
-                        <div className="flex items-center justify-center gap-3">
-                            <span className={`w-1.5 h-1.5 rounded-full ${state.isPlaying ? 'bg-green-500 shadow-[0_0_8px_#22c55e]' : 'bg-zinc-800'}`}></span>
-                            <span className="text-zinc-500 text-[10px] font-black uppercase tracking-[0.4em]">
-                                {state.isPlaying ? 'Global Feed Active' : 'Station Standby'}
-                            </span>
-                        </div>
+                        {error && <p className="text-pink-500 text-[10px] font-bold uppercase tracking-widest">{error}</p>}
                     </div>
+
                     <div className="w-full max-w-sm px-6">
-                        <audio ref={audioRef} src={state.trackUrl} />
-                        <button onClick={toggle} disabled={!state.isPlaying} className={`w-full py-6 rounded-3xl font-black uppercase text-sm tracking-widest transition-all transform active:scale-95 ${localPlaying ? 'bg-zinc-900 text-pink-500 border border-pink-500/30' : 'bg-white text-black disabled:opacity-5'}`}>
-                            {localPlaying ? 'Mute Feed' : 'Launch Feed'}
+                        <audio ref={audioRef} src={state.trackUrl} crossOrigin="anonymous" />
+                        <button 
+                            onClick={toggle} 
+                            disabled={!state.isPlaying} 
+                            className={`w-full py-6 rounded-3xl font-black uppercase text-sm tracking-widest transition-all ${localPlaying ? 'bg-zinc-900 text-pink-500' : 'bg-white text-black disabled:opacity-20 active:scale-95'}`}
+                        >
+                            {localPlaying ? 'Mute' : 'Listen Live'}
                         </button>
                     </div>
                 </div>
             );
         }
 
-        function AdminView({ state, update, serverOnline }) {
-            const [title, setTitle] = useState(state.currentTrackTitle);
-            const [url, setUrl] = useState(state.trackUrl);
-            const fileInputRef = useRef(null);
+        function AdminView({ state, update }) {
+            const [title, setTitle] = useState(state.currentTrackTitle || "");
+            const [url, setUrl] = useState(state.trackUrl || "");
+            const [loading, setLoading] = useState(false);
 
+            // Sync local state with global state initially
             useEffect(() => {
-                if (state.currentTrackTitle !== 'Initializing...') {
+                if (state.isPlaying) {
                     setTitle(state.currentTrackTitle);
                     setUrl(state.trackUrl);
                 }
-            }, [state.currentTrackTitle, state.trackUrl]);
+            }, [state.isPlaying]);
 
-            const handleFileUpload = (e) => {
-                const file = e.target.files[0];
-                if (!file) return;
-                const objectUrl = URL.createObjectURL(file);
-                setUrl(objectUrl);
-                setTitle(file.name.replace(/\.[^/.]+$/, ""));
+            const handleUpdate = async (isLive) => {
+                setLoading(true);
+                const success = await update({
+                    isPlaying: isLive,
+                    currentTrackTitle: isLive ? title : "Off Air",
+                    trackUrl: isLive ? url : "",
+                    startedAt: isLive ? Date.now() : null
+                });
+                setLoading(false);
             };
 
             return (
-                <div className="glass p-8 md:p-12 rounded-[3rem] w-full max-w-xl shadow-2xl space-y-8 animate-in slide-in-from-bottom-4 duration-500">
-                    <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-5">
-                            <div className="p-4 bg-violet-600 rounded-2xl shadow-lg shadow-violet-600/20">
-                                <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z" /></svg>
-                            </div>
-                            <div>
-                                <h2 className="text-2xl font-black italic tracking-tighter uppercase">Studio Console</h2>
-                                <p className="text-[9px] text-zinc-500 font-bold uppercase tracking-widest">Master Control</p>
-                            </div>
-                        </div>
-                        {!serverOnline && (
-                            <div className="bg-red-500/10 border border-red-500/20 px-3 py-1 rounded-full">
-                                <p className="text-[8px] font-black uppercase text-red-500">Offline Mode</p>
-                            </div>
-                        )}
-                    </div>
-
-                    <div className="p-6 border-2 border-dashed border-white/10 rounded-3xl bg-white/5 hover:border-pink-500/50 transition-all group text-center cursor-pointer" onClick={() => fileInputRef.current?.click()}>
-                        <input type="file" ref={fileInputRef} onChange={handleFileUpload} accept="audio/*" className="hidden" />
-                        <div className="space-y-2">
-                            <div className="w-12 h-12 bg-zinc-800 rounded-full flex items-center justify-center mx-auto group-hover:bg-pink-600 transition-colors">
-                                <svg className="w-6 h-6 text-zinc-400 group-hover:text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/></svg>
-                            </div>
-                            <p className="text-[10px] font-black uppercase tracking-widest text-zinc-400">Broadcaster: Select File</p>
+                <div className="glass p-8 rounded-[3rem] w-full max-w-xl shadow-2xl space-y-6">
+                    <div className="flex justify-between items-center">
+                        <h2 className="text-xl font-black uppercase italic tracking-tighter">Studio Controls</h2>
+                        <div className={`px-3 py-1 rounded-full text-[8px] font-bold ${state.isPlaying ? 'bg-green-500/20 text-green-500' : 'bg-zinc-800 text-zinc-500'}`}>
+                            {state.isPlaying ? 'BROADCASTING' : 'STANDBY'}
                         </div>
                     </div>
 
                     <div className="space-y-4">
                         <div className="space-y-2">
-                            <label className="text-[9px] font-black uppercase text-zinc-500 ml-1">Current Track Title</label>
-                            <input value={title} onChange={e => setTitle(e.target.value)} className="w-full bg-black/50 border border-white/5 p-4 rounded-xl outline-none focus:border-pink-600 font-bold text-white" />
+                            <label className="text-[10px] font-black uppercase text-zinc-500 ml-1">Track Name</label>
+                            <input 
+                                value={title} 
+                                onChange={e => setTitle(e.target.value)} 
+                                placeholder="Now Playing Title..."
+                                className="w-full bg-black/50 border border-white/5 p-4 rounded-xl outline-none focus:border-pink-600 text-white font-bold transition-colors" 
+                            />
                         </div>
                         <div className="space-y-2">
-                            <label className="text-[9px] font-black uppercase text-zinc-500 ml-1">Stream Source (URL)</label>
-                            <input value={url} onChange={e => setUrl(e.target.value)} className="w-full bg-black/50 border border-white/5 p-4 rounded-xl outline-none focus:border-pink-600 font-mono text-xs text-zinc-500" />
+                            <label className="text-[10px] font-black uppercase text-zinc-500 ml-1">Audio Stream URL (Direct File Link)</label>
+                            <input 
+                                value={url} 
+                                onChange={e => setUrl(e.target.value)} 
+                                placeholder="https://example.com/stream.mp3"
+                                className="w-full bg-black/50 border border-white/5 p-4 rounded-xl outline-none focus:border-pink-600 text-zinc-400 font-mono text-xs transition-colors" 
+                            />
                         </div>
                         <div className="flex flex-col gap-3 pt-4">
                             <button 
-                                onClick={() => update({ isPlaying: true, currentTrackTitle: title, trackUrl: url, startedAt: Date.now() })} 
-                                className="w-full bg-gradient-to-r from-pink-600 to-violet-600 py-5 rounded-2xl font-black uppercase tracking-widest text-xs hover:brightness-110 shadow-lg shadow-pink-600/20 active:scale-95 transition-all"
+                                onClick={() => handleUpdate(true)} 
+                                disabled={loading || !title || !url} 
+                                className="w-full bg-pink-600 py-5 rounded-2xl font-black uppercase tracking-widest text-xs hover:bg-pink-500 transition-all disabled:opacity-20 active:scale-[0.98]"
                             >
-                                {serverOnline ? 'Update Global Feed' : 'Set Local Feed'}
+                                {loading ? 'Syncing...' : 'Push to Global Airwaves'}
                             </button>
                             <button 
-                                onClick={() => update({ isPlaying: false, currentTrackTitle: "Off Air", trackUrl: "", startedAt: null })} 
-                                className="w-full bg-zinc-900 border border-white/5 py-3 rounded-xl font-black uppercase text-[10px] tracking-widest text-zinc-500 hover:text-red-500 transition-all"
+                                onClick={() => handleUpdate(false)} 
+                                disabled={loading || !state.isPlaying} 
+                                className="w-full bg-zinc-900 py-3 rounded-xl font-black uppercase text-[10px] tracking-widest text-zinc-500 hover:text-red-500 transition-all disabled:opacity-20"
                             >
-                                Kill Signal
+                                Cut Transmission
                             </button>
                         </div>
                     </div>
